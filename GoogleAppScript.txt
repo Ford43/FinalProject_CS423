@@ -1,0 +1,112 @@
+// --- 1. ส่วนรับข้อมูลจาก ESP32 (ทำงานทุกๆ 10 วินาทีตามที่ ESP32 ส่งมา) ---
+function doGet(e) { 
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Data"); // ระบุชื่อ Sheet ให้ชัดเจน
+  if (!sheet) sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  
+  var temp = Number(e.parameter.temp) || 0;
+  var humid = Number(e.parameter.humid) || 0;
+  var soil = Number(e.parameter.soil) || 0;
+  var light = Number(e.parameter.light) || 0;
+  var intruderStatus = (e.parameter.intruder == "1") ? "ALERT" : "Normal";
+  
+  // 1.1 คำนวณคำสั่งปั๊มน้ำ (เหมือนเดิม)
+  var command = calculateAIWatering(temp, light, humid, soil);
+  
+  // 1.2 คำนวณ Predictive Analysis: พยากรณ์เวลาที่ดินจะแห้ง (ชั่วโมง)
+  var hoursToDry = predictDryingTime(temp, light, soil);
+  
+  // บันทึกลง Sheet พร้อมข้อมูลพยากรณ์ในคอลัมน์ H
+  sheet.appendRow([new Date(), temp, humid, soil, light, command, intruderStatus, hoursToDry.toFixed(2)]);
+  
+  return ContentService.createTextOutput(command).setMimeType(ContentService.MimeType.TEXT);
+}
+
+function calculateAIWatering(temp, light, humid, soil) {
+  var wTemp = 0.67740;
+  var wLight = 0.25045;
+  var wHumid = 0.07215;
+  
+  var tempRisk = temp / 50;
+  var lightRisk = light / 4095;
+  var humidRisk = (100 - humid) / 100;
+  
+  var riskScore = (tempRisk * wTemp) + (lightRisk * wLight) + (humidRisk * wHumid);
+  
+  if (soil < 25 && riskScore > 0.4) {
+    return "ON";
+  } 
+  else if (soil < 20) {
+    return "ON";
+  } 
+  else {
+    return "OFF";
+  }
+}
+
+// --- 2. ส่วน AI / Analytics (Predictive Analysis) ---
+// พยากรณ์เวลาที่ดินจะแห้ง (เหลือ < 20%) โดยวิเคราะห์ความสัมพันธ์ของอุณหภูมิและแสง
+function predictDryingTime(temp, light, currentSoil) {
+  var targetSoil = 20; // จุดที่ถือว่าดินแห้ง
+  if (currentSoil <= targetSoil) return 0; // แห้งแล้ว
+  
+  // สร้างสมการจำลองอัตราการระเหย (Evaporation Rate: เปอร์เซ็นต์ความชื้นดินที่ลดลงต่อ 1 ชั่วโมง)
+  // สามารถปรับจูนตัวคูณ (Weights) ได้ตามการเก็บ Data จริง (Machine Learning พื้นฐาน)
+  var baseEvaporation = 0.5; // ค่าการระเหยพื้นฐาน
+  var tempFactor = (temp > 25) ? (temp - 25) * 0.15 : 0; // อุณหภูมิสูงกว่า 25 ระเหยเร็วขึ้น
+  var lightFactor = (light / 4095) * 2.0; // แสงสว่างมาก ระเหยเร็วขึ้น
+  
+  var evaporationRate = baseEvaporation + tempFactor + lightFactor;
+  if (evaporationRate < 0.1) evaporationRate = 0.1; // ป้องกันค่าติดลบ
+  
+  var diffSoil = currentSoil - targetSoil;
+  var hoursToDry = diffSoil / evaporationRate; // คำนวณเวลาที่ใช้ (ชั่วโมง)
+  
+  return hoursToDry;
+}
+
+// --- 3. ส่วน Cloud Logic (สรุปสถิติรายวัน) ---
+// ฟังก์ชันนี้จะดึงข้อมูลทั้งหมดของวันนี้ มาหาค่าเฉลี่ยแสง และสรุปการใช้น้ำ
+function summarizeDailyData() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var dataSheet = ss.getSheetByName("Data");
+  var summarySheet = ss.getSheetByName("DailySummary");
+  
+  var data = dataSheet.getDataRange().getValues();
+  var today = new Date();
+  today.setHours(0,0,0,0); // รีเซ็ตเวลาเป็นเที่ยงคืนของวันนี้
+  
+  var totalLight = 0;
+  var countLight = 0;
+  var pumpOnCount = 0;
+  
+  // วนลูปอ่านข้อมูลบรรทัดที่ 2 เป็นต้นไป (ข้าม Header)
+  for (var i = 1; i < data.length; i++) {
+    var rowDate = new Date(data[i][0]);
+    rowDate.setHours(0,0,0,0);
+    
+    // กรองเอาเฉพาะข้อมูลของ "เมื่อวาน" (เพราะปกติเราจะสรุปผลตอนเที่ยงคืน)
+    var yesterday = new Date(today);
+    yesterday.setDate(yesterday.getDate() - 1);
+    
+    if (rowDate.getTime() === yesterday.getTime()) {
+      var lightVal = Number(data[i][4]); // คอลัมน์ แสง (E)
+      var commandVal = data[i][5]; // คอลัมน์ Command (F)
+      
+      totalLight += lightVal;
+      countLight++;
+      if (commandVal === "ON") {
+        pumpOnCount++;
+      }
+    }
+  }
+  
+  if (countLight > 0) {
+    var avgLight = totalLight / countLight;
+    // สมมติ: ปั๊มทำงาน 1 ครั้ง (จากโค้ดคือ ESP ส่งข้อมูลทุก 10 วินาที) เท่ากับการจ่ายน้ำ 0.05 ลิตร (ปรับแก้เลขนี้ได้ตามสเปกปั๊มจริง)
+    var estWaterLiters = pumpOnCount * 0.05; 
+    
+    // บันทึกสรุปรายวันลง Sheet 'DailySummary'
+    var dateString = yesterday.toLocaleDateString('th-TH');
+    summarySheet.appendRow([dateString, avgLight.toFixed(2), pumpOnCount, estWaterLiters.toFixed(2)]);
+  }
+}
